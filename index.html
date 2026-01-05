@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Neon Breaker: Starship Steel</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&display=swap');
+
+        * { padding: 0; margin: 0; box-sizing: border-box; }
+        body {
+            background-color: #050505;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            overflow: hidden;
+            font-family: 'Orbitron', sans-serif;
+            touch-action: none;
+            user-select: none; 
+        }
+        #gameContainer {
+            position: relative;
+            width: 100%;
+            height: 100%;
+        }
+        canvas {
+            display: block;
+            background: linear-gradient(to bottom, #020205, #101020);
+            border-bottom: 2px solid #333;
+        }
+        #uiLayer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: #0ff;
+            font-size: 18px;
+            pointer-events: none;
+            z-index: 10;
+            text-shadow: 0 0 5px #0ff;
+        }
+        #statusLabel {
+            position: absolute;
+            top: 50px;
+            left: 20px;
+            color: #ffaa00;
+            font-size: 14px;
+            font-weight: bold;
+            text-shadow: 0 0 10px #ff0000;
+            display: none; 
+        }
+        #startOverlay {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #fff;
+            text-align: center;
+            pointer-events: none;
+            z-index: 20;
+            transition: opacity 0.3s;
+            background: rgba(0,0,0,0.9);
+            padding: 30px;
+            border-radius: 12px;
+            border: 2px solid #444;
+            box-shadow: 0 0 30px rgba(0, 0, 0, 0.8);
+        }
+        #startOverlay h1 { font-size: 28px; margin-bottom: 10px; color: #fff; text-shadow: 0 0 10px #fff; }
+        #startOverlay p { font-size: 14px; color: #aaa; }
+        
+        #btnMute {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            padding: 10px 15px;
+            background: #222;
+            color: #fff;
+            border: 1px solid #555;
+            z-index: 30;
+            font-family: sans-serif;
+            font-size: 12px;
+            border-radius: 4px;
+        }
+    </style>
+</head>
+<body>
+
+<div id="gameContainer">
+    <div id="uiLayer">Score: <span id="scoreLabel">0</span></div>
+    <div id="statusLabel">🔥 FIREBALL ACTIVE 🔥</div>
+    <button id="btnMute">🔊 SOUND ON</button>
+    <div id="startOverlay">
+        <h1>NEON BREAKER</h1>
+        <p>TAP TO START</p>
+        <p style="font-size: 10px; margin-top: 10px; color:#aaa; font-style:italic">Find the 3 hidden power-ups!</p>
+    </div>
+    <canvas id="myCanvas"></canvas>
+</div>
+
+<script>
+    // --- 1. AUDIO ENGINE (With Throttling) ---
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    const audioCtx = new AudioContext();
+    let isMuted = false;
+    let musicInterval;
+    let musicStep = 0;
+    
+    // Limits sounds to prevent distortion
+    let lastSmashTime = 0;
+
+    const bassline = [110, 110, 220, 110, 130.81, 110, 164.81, 110]; 
+
+    function playTone(freq, type, duration, vol=0.1) {
+        if (isMuted) return;
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        const osc = audioCtx.createOscillator();
+        const gainNode = audioCtx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+        gainNode.gain.setValueAtTime(vol, audioCtx.currentTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+        osc.connect(gainNode);
+        gainNode.connect(audioCtx.destination);
+        osc.start();
+        osc.stop(audioCtx.currentTime + duration);
+    }
+
+    function playHit() { playTone(800 + Math.random()*200, 'sine', 0.1); }
+    
+    // NEW: Throttled Smash Sound
+    function playSmash() { 
+        const now = Date.now();
+        // Only play if 60ms has passed since last smash
+        if(now - lastSmashTime > 60) {
+            playTone(100, 'sawtooth', 0.3, 0.3); // Deeper, cleaner sound
+            lastSmashTime = now;
+        }
+    } 
+    
+    function playPaddle() { playTone(200, 'square', 0.1); }
+    function playPowerup() { 
+        if(isMuted) return;
+        playTone(400, 'sine', 0.1);
+        setTimeout(()=>playTone(600, 'sine', 0.1), 100);
+        setTimeout(()=>playTone(800, 'sine', 0.2), 200);
+    }
+
+    function startMusic() {
+        if(musicInterval) clearInterval(musicInterval);
+        musicStep = 0;
+        musicInterval = setInterval(() => {
+            if(!isMuted && gameState === "PLAYING") {
+                let note = bassline[musicStep % bassline.length];
+                playTone(note, 'sawtooth', 0.15, 0.08);
+                musicStep++;
+            }
+        }, 200); 
+    }
+
+    document.getElementById('btnMute').addEventListener('click', (e) => {
+        isMuted = !isMuted;
+        e.target.innerText = isMuted ? "🔇 SOUND OFF" : "🔊 SOUND ON";
+    });
+
+
+    // --- 2. GAME VARIABLES ---
+    const canvas = document.getElementById("myCanvas");
+    const ctx = canvas.getContext("2d");
+    const scoreLabel = document.getElementById("scoreLabel");
+    const statusLabel = document.getElementById("statusLabel");
+    const startOverlay = document.getElementById("startOverlay");
+
+    let W, H;
+    let gameState = "START"; 
+    let score = 0;
+    
+    // Bricks
+    let brickRowCount = 8; 
+    let brickColumnCount = 6; 
+    let brickPadding = 6;
+    let brickOffsetTop = 70;
+    let brickOffsetLeft = 10;
+    let brickHeight = 18; 
+    let brickWidth; 
+    
+    let bricks = [];
+    let particles = [];
+    let stars = [];
+    
+    // Speed
+    let ball = { x: 0, y: 0, radius: 5, dx: 0, dy: 0, speedBase: 4.5, maxSpeed: 7 }; 
+    
+    // Paddle
+    let paddle = { h: 16, wBase: 100, x: 0 }; // Slightly thicker for steel look
+
+    // Powerups
+    let fallingPowerups = [];
+    let isFireball = false;
+    let fireballTimer = null;
+    let paddleWidthMultipler = 1;
+
+    // --- 3. LOGIC ---
+
+    function initBricks() {
+        brickWidth = (W - (brickOffsetLeft * 2) - (brickPadding * (brickColumnCount - 1))) / brickColumnCount;
+        bricks = [];
+        let brickList = [];
+
+        for (let c = 0; c < brickColumnCount; c++) {
+            bricks[c] = [];
+            for (let r = 0; r < brickRowCount; r++) {
+                let hp = r < 3 ? 2 : 1; 
+                let b = { x: 0, y: 0, hp: hp, status: 1, hasPowerup: false };
+                bricks[c][r] = b;
+                brickList.push(b);
+            }
+        }
+
+        // Shuffle
+        for (let i = brickList.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [brickList[i], brickList[j]] = [brickList[j], brickList[i]];
+        }
+
+        // 3 Random Powerups
+        for(let i = 0; i < 3; i++) {
+            if(brickList[i]) brickList[i].hasPowerup = true;
+        }
+    }
+
+    function initStars() {
+        stars = [];
+        for(let i=0; i<50; i++) {
+            stars.push({
+                x: Math.random() * W, y: Math.random() * H,
+                size: Math.random() * 2,
+                speed: Math.random() * 3 + 1
+            });
+        }
+    }
+
+    function resize() {
+        W = window.innerWidth;
+        H = window.innerHeight;
+        canvas.width = W;
+        canvas.height = H;
+        if(gameState === "START") {
+            paddle.x = (W - paddle.wBase) / 2;
+            ball.x = W / 2;
+            ball.y = H - 50;
+        }
+        initBricks();
+        initStars();
+    }
+    window.addEventListener('resize', resize);
+    resize(); 
+
+    // --- 4. CONTROLS ---
+    const moveHandler = (e) => {
+        if(gameState !== "PLAYING") return;
+        e.preventDefault();
+        let clientX = e.touches ? e.touches[0].clientX : e.clientX;
+        let rx = clientX - canvas.offsetLeft;
+        if(rx > 0 && rx < W) {
+            paddle.x = rx - (paddle.wBase * paddleWidthMultipler) / 2;
+        }
+    };
+    
+    const startHandler = (e) => {
+        if(e.type === 'touchstart') e.preventDefault();
+        if(audioCtx.state === 'suspended') audioCtx.resume();
+
+        if(gameState !== "PLAYING") {
+            if(gameState !== "START") {
+                score = 0;
+                scoreLabel.innerText = "0";
+                initBricks();
+                fallingPowerups = [];
+                isFireball = false;
+                statusLabel.style.display = "none";
+            }
+            gameState = "PLAYING";
+            startOverlay.style.opacity = 0;
+            ball.x = W / 2;
+            ball.y = H - 60;
+            ball.dx = (Math.random() * 4) - 2; 
+            ball.dy = -ball.speedBase;
+            startMusic();
+        }
+    };
+
+    canvas.addEventListener("touchmove", moveHandler, {passive: false});
+    canvas.addEventListener("touchstart", startHandler, {passive: false});
+    canvas.addEventListener("mousemove", moveHandler);
+    canvas.addEventListener("mousedown", startHandler);
+
+    // --- 5. EFFECTS ---
+    class Particle {
+        constructor(x, y, color, isFire) {
+            this.x = x; this.y = y;
+            this.color = color;
+            this.size = Math.random() * 3 + 1;
+            this.vx = (Math.random() - 0.5) * (isFire ? 8 : 4); 
+            this.vy = (Math.random() - 0.5) * (isFire ? 8 : 4);
+            this.life = 1.0; 
+        }
+        update() {
+            this.x += this.vx; this.y += this.vy;
+            this.life -= 0.05; 
+        }
+        draw() {
+            ctx.globalAlpha = this.life;
+            ctx.fillStyle = this.color;
+            ctx.beginPath();
+            ctx.arc(this.x, this.y, this.size, 0, Math.PI*2);
+            ctx.fill();
+            ctx.globalAlpha = 1.0;
+        }
+    }
+
+    function activateFireball() {
+        isFireball = true;
+        playPowerup();
+        statusLabel.style.display = "block";
+        if(fireballTimer) clearTimeout(fireballTimer);
+        fireballTimer = setTimeout(() => {
+            isFireball = false;
+            statusLabel.style.display = "none";
+        }, 10000); 
+    }
+
+    // --- 6. RENDER LOOP ---
+    function draw() {
+        // Background
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0,0,W,H);
+        
+        ctx.fillStyle = "#555";
+        stars.forEach(s => {
+            ctx.beginPath(); ctx.arc(s.x, s.y, s.size, 0, Math.PI*2); ctx.fill();
+            s.y += s.speed;
+            if(s.y > H) s.y = 0;
+        });
+
+        // --- DRAW BRICKS ---
+        let activeBricks = 0;
+        for (let c = 0; c < brickColumnCount; c++) {
+            for (let r = 0; r < brickRowCount; r++) {
+                let b = bricks[c][r];
+                if (b.status === 1) {
+                    activeBricks++;
+                    let bx = (c * (brickWidth + brickPadding)) + brickOffsetLeft;
+                    let by = (r * (brickHeight + brickPadding)) + brickOffsetTop;
+                    b.x = bx; b.y = by;
+
+                    ctx.beginPath();
+                    ctx.rect(bx, by, brickWidth, brickHeight);
+                    if(b.hp === 2) ctx.fillStyle = "#00ccff"; 
+                    else ctx.fillStyle = "#0055ff"; 
+                    
+                    if(b.hasPowerup) {
+                        ctx.shadowBlur = 5;
+                        ctx.shadowColor = "#ff0000";
+                    } else {
+                        ctx.shadowBlur = 0;
+                    }
+
+                    ctx.fill();
+                    ctx.shadowBlur = 0;
+                    ctx.closePath();
+                }
+            }
+        }
+
+        if(activeBricks === 0 && gameState === "PLAYING") {
+            gameState = "WIN";
+            startOverlay.innerHTML = "<h1 style='color:#0f0'>YOU WIN!</h1><p>Score: " + score + "</p><p>Tap to Play Again</p>";
+            startOverlay.style.opacity = 1;
+            clearInterval(musicInterval);
+        }
+
+        // --- DRAW STARSHIP STEEL PADDLE ---
+        let pW = paddle.wBase * paddleWidthMultipler;
+        let pColor = isFireball ? "#ffaa00" : "#00ffff"; // Core color
+        
+        // 1. Metal Gradient Body
+        let grad = ctx.createLinearGradient(paddle.x, H - paddle.h, paddle.x, H);
+        grad.addColorStop(0, '#888');   // Highlight
+        grad.addColorStop(0.4, '#444'); // Midtone
+        grad.addColorStop(1, '#222');   // Shadow
+        ctx.fillStyle = grad;
+        ctx.fillRect(paddle.x, H - paddle.h - 10, pW, paddle.h);
+        
+        // 2. Steel Borders
+        ctx.strokeStyle = "#222";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(paddle.x, H - paddle.h - 10, pW, paddle.h);
+
+        // 3. Rivets (Dots)
+        ctx.fillStyle = "#111";
+        ctx.beginPath();
+        ctx.arc(paddle.x + 5, H - paddle.h - 5, 2, 0, Math.PI*2); // Top Left
+        ctx.arc(paddle.x + pW - 5, H - paddle.h - 5, 2, 0, Math.PI*2); // Top Right
+        ctx.arc(paddle.x + 5, H - 15, 2, 0, Math.PI*2); // Bot Left
+        ctx.arc(paddle.x + pW - 5, H - 15, 2, 0, Math.PI*2); // Bot Right
+        ctx.fill();
+
+        // 4. Glowing Engine Core (The "Life" of the paddle)
+        ctx.fillStyle = pColor;
+        ctx.shadowBlur = 15;
+        ctx.shadowColor = pColor;
+        // Central light bar
+        ctx.fillRect(paddle.x + (pW/2) - 15, H - paddle.h - 8, 30, 4);
+        ctx.shadowBlur = 0;
+
+        // --- DRAW FALLING POWERUPS ---
+        fallingPowerups.forEach((p, i) => {
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 8, 0, Math.PI*2);
+            ctx.fillStyle = "#ffaa00"; 
+            ctx.fill();
+            ctx.strokeStyle = "#fff";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.fillStyle = "#fff";
+            ctx.font = "bold 10px Arial";
+            ctx.fillText("🔥", p.x-5, p.y+4);
+            p.y += 2.5; 
+
+            if(p.y > H - paddle.h - 10 && p.y < H && p.x > paddle.x && p.x < paddle.x + pW) {
+                activateFireball();
+                fallingPowerups.splice(i, 1);
+            }
+        });
+
+        // Draw Particles
+        particles.forEach((p, i) => {
+            p.update();
+            p.draw();
+            if(p.life <= 0) particles.splice(i, 1);
+        });
+
+        // Draw Ball
+        ctx.beginPath();
+        ctx.arc(ball.x, ball.y, ball.radius, 0, Math.PI*2);
+        if (isFireball) {
+            ctx.fillStyle = "#ffaa00"; 
+            ctx.shadowBlur = 15;
+            ctx.shadowColor = "#ff0000";
+            particles.push(new Particle(ball.x, ball.y, "#ffaa00", false));
+        } else {
+            ctx.fillStyle = "#fff";
+            ctx.shadowBlur = 0;
+        }
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.closePath();
+
+        // --- PHYSICS ---
+        if(gameState === "PLAYING") {
+            ball.x += ball.dx;
+            ball.y += ball.dy;
+
+            // Walls
+            if(ball.x + ball.dx > W - ball.radius || ball.x + ball.dx < ball.radius) {
+                ball.dx = -ball.dx;
+                playPaddle();
+            }
+            if(ball.y + ball.dy < ball.radius) {
+                ball.dy = -ball.dy;
+                playPaddle();
+            } 
+            
+            // Paddle
+            else if(ball.y + ball.dy > H - paddle.h - 10) {
+                if(ball.x > paddle.x && ball.x < paddle.x + pW) {
+                    ball.dy = -Math.abs(ball.dy); 
+                    if(Math.abs(ball.dy) < ball.maxSpeed) ball.dy *= 1.05;
+                    let hitPoint = ball.x - (paddle.x + pW/2);
+                    ball.dx = hitPoint * 0.25; 
+                    playPaddle();
+                }
+                else if (ball.y > H) {
+                    gameState = "GAMEOVER";
+                    clearInterval(musicInterval);
+                    startOverlay.innerHTML = "<h1 style='color:red'>GAME OVER</h1><p>Tap to Restart</p>";
+                    startOverlay.style.opacity = 1;
+                }
+            }
+
+            // Brick Collisions
+            let hitThisFrame = false;
+            for(let c=0; c<brickColumnCount; c++) {
+                for(let r=0; r<brickRowCount; r++) {
+                    let b = bricks[c][r];
+                    if(b.status === 1) {
+                        if(ball.x > b.x && ball.x < b.x + brickWidth && ball.y > b.y && ball.y < b.y + brickHeight) {
+                            if(isFireball) {
+                                b.status = 0;
+                                score += 20;
+                                playSmash(); // Now Throttled!
+                                for(let i=0; i<10; i++) particles.push(new Particle(ball.x, ball.y, "#ffaa00", true));
+                                if(b.hasPowerup) fallingPowerups.push({x: b.x + brickWidth/2, y: b.y + brickHeight});
+                            } 
+                            else if (!hitThisFrame) {
+                                ball.dy = -ball.dy;
+                                b.hp--;
+                                score += 10;
+                                playHit();
+                                for(let i=0; i<5; i++) particles.push(new Particle(ball.x, ball.y, b.hp === 1 ? "#00ccff" : "#fff", false));
+                                if(b.hp <= 0) {
+                                    b.status = 0;
+                                    if(b.hasPowerup) fallingPowerups.push({x: b.x + brickWidth/2, y: b.y + brickHeight});
+                                }
+                                hitThisFrame = true;
+                            }
+                            scoreLabel.innerText = score;
+                        }
+                    }
+                }
+            }
+        }
+        requestAnimationFrame(draw);
+    }
+    
+    draw();
+
+</script>
+</body>
+</html>
